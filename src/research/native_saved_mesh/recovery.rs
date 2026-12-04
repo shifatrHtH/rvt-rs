@@ -12,6 +12,9 @@ pub enum SavedMeshRecovery {
     /// Use [`Self::SharedBoundary`] and plan matching oblique plane–cylinder
     /// edges when the saved samples agree.
     SharedBoundaryWithAgreeingStrip,
+    /// Try the scoped shared-trim planners on measured plane and cylinder carriers.
+    #[cfg(feature = "local-shared-trim-trial")]
+    SharedBoundaryWithPreparedTrim,
 }
 
 #[cfg(feature = "unstable-research")]
@@ -22,6 +25,10 @@ thread_local! {
 pub(crate) fn switch_enabled(read_environment: impl FnOnce() -> bool) -> bool {
     #[cfg(feature = "unstable-research")]
     if let Some(recovery) = RECOVERY.get() {
+        #[cfg(feature = "local-shared-trim-trial")]
+        if recovery == SavedMeshRecovery::SharedBoundaryWithPreparedTrim {
+            return true;
+        }
         return matches!(
             recovery,
             SavedMeshRecovery::SharedBoundary | SavedMeshRecovery::SharedBoundaryWithAgreeingStrip
@@ -40,6 +47,11 @@ pub(crate) fn agreeing_strip_enabled() -> bool {
     }
     #[cfg(not(feature = "unstable-research"))]
     false
+}
+
+#[cfg(feature = "local-shared-trim-trial")]
+pub(crate) fn prepared_trim_enabled() -> bool {
+    RECOVERY.get() == Some(SavedMeshRecovery::SharedBoundaryWithPreparedTrim)
 }
 
 #[cfg(not(feature = "unstable-research"))]

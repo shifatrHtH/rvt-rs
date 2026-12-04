@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+#[cfg(feature = "local-shared-trim-trial")]
+mod body_trim;
 pub(crate) mod recovery;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3901,6 +3903,66 @@ pub fn graphics_including_filtered<'a>(
 ) -> GraphicsMeshes {
     graphics_impl(g, resolver, detail_level, true, true, false)
 }
+/// Find one selected cylinder that the older two-loop decoder refused. A
+/// successful decode establishes scope for the current element, since another
+/// carrier of the same element may need the matching-edge repair as well.
+#[cfg(feature = "local-shared-trim-trial")]
+fn newly_decoded_cylinder<'a>(
+    root: &'a ObjectGraph,
+    resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
+    selected: &[crate::native_graphics_traversal::SelectedGraphics],
+    indices: &mut BTreeMap<Option<u64>, PointerIndex<'a>>,
+) -> Option<(Option<u64>, FaceMesh)> {
+    let mut seen = BTreeSet::new();
+    for entry in selected
+        .iter()
+        .filter(|entry| !entry.hidden && !entry.filtered)
+    {
+        let owner = entry.source_owner_id;
+        let graph = match owner {
+            Some(id) => match resolver(id) {
+                Some(graph) => graph,
+                None => continue,
+            },
+            None => root,
+        };
+        let carrier = &graph.objects[entry.object_index];
+        if carrier.class_name != "Geometry" {
+            continue;
+        }
+        let index = indices
+            .entry(owner)
+            .or_insert_with(|| PointerIndex::new(graph));
+        let Some(faces) = carrier.fields["m_pFaces"].as_array() else {
+            continue;
+        };
+        for face in faces {
+            let Some(fi) = index.resolve(entry.object_index, face).ok().flatten() else {
+                continue;
+            };
+            if !seen.insert((owner, fi)) {
+                continue;
+            }
+            let Some(si) = index
+                .resolve(fi, &graph.objects[fi].fields["m_pSurf"])
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            if graph.objects[si].class_name != "CylSurf"
+                || !face_loops(graph, index, fi).is_ok_and(|loops| loops.len() > 2)
+            {
+                continue;
+            }
+            if let Ok(mesh) = cylinder_face(graph, fi, CylinderTessellationProfile::default()) {
+                return Some((owner, mesh));
+            }
+        }
+    }
+    None
+}
+
 fn graphics_impl<'a>(
     g: &'a ObjectGraph,
     resolver: &dyn Fn(u64) -> Option<&'a ObjectGraph>,
@@ -3948,7 +4010,19 @@ fn graphics_impl<'a>(
         profile_observations: selection.profile_observations,
         ..Default::default()
     };
+    #[cfg(feature = "local-shared-trim-trial")]
+    let prepared_trim = !pre2023 && recovery::prepared_trim_enabled();
+    #[cfg(not(feature = "local-shared-trim-trial"))]
+    let prepared_trim = false;
     let mut pointer_indices = BTreeMap::new();
+    #[cfg(feature = "local-shared-trim-trial")]
+    let mut expanded_cylinder = if prepared_trim {
+        newly_decoded_cylinder(g, resolver, &selection.selected, &mut pointer_indices)
+    } else {
+        None
+    };
+    #[cfg(feature = "local-shared-trim-trial")]
+    let prepared_trim = expanded_cylinder.is_some();
     // Each owner graph's empty-trim evidence, from one walk of it: the walk
     // for each unbounded face cost faces × objects (#1833).
     let mut empty_trims = BTreeMap::new();
@@ -3976,18 +4050,36 @@ fn graphics_impl<'a>(
         let mut hermite_perimeter = None;
         let result = (|| -> Result<()> {
             if obj.class_name == "Geometry" {
-                for ptr in obj.fields["m_pFaces"]
+                let faces = obj.fields["m_pFaces"]
                     .as_array()
-                    .context("geometry faces")?
-                {
+                    .context("geometry faces")?;
+                let mut by_face = BTreeMap::new();
+                for ptr in faces {
                     let fi = index.resolve(oi, ptr)?.context("null geometry face")?;
-                    match face_indexed(
-                        g,
-                        index,
-                        fi,
-                        recover_hermite.then_some(&mut hermite_perimeter),
-                    )? {
+                    #[cfg(feature = "local-shared-trim-trial")]
+                    let predecoded = if expanded_cylinder.as_ref().is_some_and(|(owner, mesh)| {
+                        *owner == selected.source_owner_id && mesh.face_index == fi
+                    }) {
+                        expanded_cylinder.take().map(|(_, mesh)| mesh)
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "local-shared-trim-trial"))]
+                    let predecoded = None;
+                    let mesh = match predecoded {
+                        Some(mesh) => Some(mesh),
+                        None => face_indexed(
+                            g,
+                            index,
+                            fi,
+                            recover_hermite.then_some(&mut hermite_perimeter),
+                        )?,
+                    };
+                    match mesh {
                         Some(m) => {
+                            if prepared_trim {
+                                by_face.insert(fi, decoded.len());
+                            }
                             let face = &g.objects[fi];
                             if let Some(si) = index.resolve(fi, &face.fields["m_pSurf"])? {
                                 let surface = &g.objects[si];
@@ -4030,6 +4122,15 @@ fn graphics_impl<'a>(
                             }
                         }
                     }
+                }
+                #[cfg(feature = "local-shared-trim-trial")]
+                if prepared_trim
+                    && !selected.hidden
+                    && !selected.filtered
+                    && by_face.len() == faces.len()
+                    && body_trim::rigid_placement(selected.world_transform)
+                {
+                    let _ = body_trim::try_rebuild(g, index, &by_face, &mut decoded);
                 }
             } else if obj.class_name == "GPolyMesh" {
                 let ti = index

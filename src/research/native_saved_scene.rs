@@ -949,3 +949,21 @@ mod tests {
         assert_eq!(batch_end(&named, 0, &weights, 99), 1);
     }
 }
+
+/// Visits Fine Saved geometry with an explicit research recovery policy.
+#[cfg(feature = "local-shared-trim-trial")]
+pub fn visit_fine_saved_with_recovery(
+    file: &mut RevitFile,
+    options: &Options,
+    recovery: SavedMeshRecovery,
+    visit: impl FnMut(SavedElement) -> Result<()>,
+) -> Result<()> {
+    extract_in_batches_with_recovery(
+        file,
+        options,
+        3,
+        &WalkerControl::default(),
+        Some(recovery),
+        visit,
+    )
+}
